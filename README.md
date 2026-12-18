@@ -48,6 +48,32 @@ next/previous matching line. `t` toggles a table of contents of the
 document's headings; move with the arrow keys or `j`/`k` and press `Enter`
 (or click a heading) to jump to that section.
 
+To review a document, select the text you have feedback on and press `c`.
+Type your comment and press `Enter` to save it; `Ctrl+J` starts a new line
+and `Esc` discards the comment. Each comment is saved as soon as you finish
+it to a JSON file next to the document, so `mdp plan.md` writes
+`plan.md.comments.json`. Every entry records the Markdown source lines it
+covers, the text you selected, and your comment:
+
+```json
+{
+  "document": "plan.md",
+  "comments": [
+    {
+      "id": 1,
+      "start_line": 19,
+      "end_line": 19,
+      "quote": "redis.set(key, price.dump(), ex=86_400)",
+      "comment": "A 24 hour TTL is too long. Start with 5 minutes.",
+      "created_at": "2026-12-18T10:23:55-05:00"
+    }
+  ]
+}
+```
+
+Send the file back to the author, or ask an agent to read
+`plan.md.comments.json` and address each comment in `plan.md`.
+
 Copying uses `pbcopy` on macOS, or `wl-copy`, `xclip`, or `xsel` when
 available on Linux. Otherwise, including over SSH, it sends a clipboard
 request to your terminal using OSC 52. The terminal must support and allow

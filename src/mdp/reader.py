@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import ClassVar
 
 from rich.console import Console, RenderableType
@@ -17,16 +18,17 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import VerticalScroll
 from textual.driver import Driver
-from textual.geometry import Offset
+from textual.geometry import Offset, Region
 from textual.message import Message
 from textual.reactive import var
 from textual.screen import Screen
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.widget import Widget
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Input, OptionList, Static, TextArea
 
 from mdp import WORD_PATTERN, reading_minutes
+from mdp.comments import add_comment, comments_path
 
 
 def clipboard_command() -> list[str]:
@@ -116,6 +118,53 @@ def find_headings(text: Text) -> list[tuple[int, int, str]]:
                 seen.add(heading[0])
                 headings.append((row, heading[1], heading[2]))
     return headings
+
+
+def source_lines(text: Text, selection: Selection) -> tuple[int, int] | None:
+    """Return the first and last Markdown source lines a selection covers.
+
+    Only selected text counts, not spaces or layout such as panel borders
+    and code padding, so a selection of only those returns None.
+    """
+    rows = text.split("\n", allow_blank=True)
+    start = selection.start or Offset(0, 0)
+    end = selection.end or Offset(len(rows[-1]), len(rows) - 1)
+    found: list[int] = []
+    for y in range(start.y, min(end.y, len(rows) - 1) + 1):
+        first = start.x if y == start.y else 0
+        last = end.x if y == end.y else len(rows[y])
+        for span_start, span_end, style in rows[y].spans:
+            selected = rows[y].plain[
+                max(first, span_start) : min(last, span_end)
+            ]
+            if (
+                selected.strip()
+                and isinstance(style, Style)
+                and (lines := style.meta.get("mdp_lines"))
+            ):
+                found.extend(lines)
+    return (min(found), max(found)) if found else None
+
+
+class CommentBox(TextArea):
+    """Enter saves the comment; Shift+Enter or Ctrl+J starts a new line."""
+
+    class Submitted(Message):
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    async def _on_key(self, event: events.Key) -> None:
+        # Textual calls this before TextArea's own handler, which inserts a
+        # newline for Enter unless the event's default is prevented.
+        if event.key == "enter":
+            self.post_message(self.Submitted(self.text))
+        elif event.key in {"shift+enter", "ctrl+j"}:
+            self.insert("\n")
+        else:
+            return
+        event.stop()
+        event.prevent_default()
 
 
 class Contents(OptionList):
@@ -243,6 +292,10 @@ class Reader(App[None]):
     #document { width: 100%; height: auto; }
     #status { dock: bottom; height: 1; color: ansi_default; text-style: dim; }
     #search { dock: bottom; display: none; height: 3; }
+    #comment {
+        dock: bottom; display: none; height: 7; margin-bottom: 1;
+        border: round $accent; background: ansi_default;
+    }
     #contents {
         layer: contents; dock: left; display: none;
         width: auto; max-width: 50%; margin-bottom: 1;
@@ -266,6 +319,7 @@ class Reader(App[None]):
         Binding("G,end", "edge(True)", show=False),
         Binding("slash", "search", "Search"),
         Binding("t", "toggle_contents", "Contents"),
+        Binding("c", "comment", "Comment"),
         Binding("n", "next_match(1)", show=False),
         Binding("N", "next_match(-1)", show=False),
     ]
@@ -280,6 +334,7 @@ class Reader(App[None]):
         center: bool = True,
         stats: str = "",
         word_count: int = 0,
+        path: Path | None = None,
     ) -> None:
         super().__init__(ansi_color=True)
         # Preserve terminal defaults instead of mapping them to theme RGB.
@@ -291,6 +346,9 @@ class Reader(App[None]):
         self.center = center
         self.stats = stats
         self.word_count = word_count
+        self.path = path
+        # The quote and source lines of the comment being written.
+        self.commenting: tuple[str, tuple[int, int] | None] = ("", None)
         self.document_text = Text()
         self.line_words: list[int] = []
         self.headings: list[tuple[int, int, str]] = []
@@ -330,6 +388,7 @@ class Reader(App[None]):
         yield Input(
             placeholder="Search (Enter to find, Esc to close)", id="search"
         )
+        yield CommentBox(id="comment")
         yield Contents(id="contents")
         with VerticalScroll(id="viewport"):
             yield Document(id="document")
@@ -424,15 +483,16 @@ class Reader(App[None]):
         text = result[0]
         if self.clipboard_writer(text):
             self.copied_text = text
-            self.show_status("Copied selection | Esc clears")
+            self.show_status("Copied | c comments | Esc clears")
         else:
             self.copy_to_clipboard(text)
-            self.show_status("Copy sent to terminal via OSC 52")
+            self.show_status("Copy sent to terminal | c comments")
 
     def action_cancel(self) -> None:
         self.screen.clear_selection()
         self.query_one(Document).update(self.document_text)
         self.query_one("#search", Input).display = False
+        self.query_one(CommentBox).display = False
         self.query_one(Contents).display = False
         self.query_one("#viewport").focus()
         self.show_status()
@@ -476,6 +536,70 @@ class Reader(App[None]):
         contents.display = True
         contents.focus()
         self.show_status("Enter jumps | t or Esc closes")
+
+    def action_comment(self) -> None:
+        if self.path is None:
+            self.show_status("Comments need a Markdown file")
+            return
+        document = self.query_one(Document)
+        selection = document.text_selection
+        result = document.get_selection(selection) if selection else None
+        if selection is None or result is None or not result[0].strip():
+            self.show_status("Select text to comment on")
+            return
+        lines = source_lines(self.document_text, selection)
+        self.commenting = (result[0], lines)
+        # Typing in the box clears the selection, so mark the text the
+        # comment is about the way search marks a match.
+        rows = self.document_text.plain.split("\n")
+        start = selection.start or Offset(0, 0)
+        end = selection.end or Offset(len(rows[-1]), len(rows) - 1)
+        marked = self.document_text.copy()
+        marked.stylize(
+            "reverse",
+            sum(len(row) + 1 for row in rows[: start.y]) + start.x,
+            sum(len(row) + 1 for row in rows[: end.y]) + end.x,
+        )
+        document.update(marked)
+        box = self.query_one(CommentBox)
+        if lines is None:
+            box.border_title = "Comment"
+        elif lines[0] == lines[1]:
+            box.border_title = f"Comment on line {lines[0]}"
+        else:
+            box.border_title = f"Comment on lines {lines[0]}-{lines[1]}"
+        box.border_subtitle = "Enter saves • Ctrl+J new line • Esc cancels"
+        box.clear()
+        box.display = True
+        box.focus()
+        self.show_status(f"Saves to {comments_path(self.path).name}")
+        # The box covers the bottom of the viewport, so keep the end of the
+        # selection in view above it.
+        self.call_after_refresh(
+            self.query_one("#viewport", VerticalScroll).scroll_to_region,
+            Region(0, end.y, 1, 1),
+            animate=False,
+        )
+
+    def on_comment_box_submitted(self, event: CommentBox.Submitted) -> None:
+        assert self.path is not None
+        comment = event.text.strip()
+        if not comment:
+            self.action_cancel()
+            return
+        quote, lines = self.commenting
+        try:
+            comment_id = add_comment(
+                self.path, lines=lines, quote=quote, comment=comment
+            )
+        except (OSError, ValueError) as error:
+            # Keep the box open so the comment isn't lost.
+            self.show_status(f"Not saved: {error}")
+            return
+        self.action_cancel()
+        self.show_status(
+            f"Saved comment {comment_id} to {comments_path(self.path).name}"
+        )
 
     def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
@@ -522,6 +646,7 @@ def show_reader(
     center: bool,
     stats: str,
     word_count: int,
+    path: Path | None,
 ) -> None:
     reader = Reader(
         renderable,
@@ -531,5 +656,6 @@ def show_reader(
         center=center,
         stats=stats,
         word_count=word_count,
+        path=path,
     )
     reader.run()

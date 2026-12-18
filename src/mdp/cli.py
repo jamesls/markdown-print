@@ -59,5 +59,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         center=args.center,
         page=args.page,
         pager="less" if args.pager == "less" else None,
+        path=markdown_path,
     )
     return 0

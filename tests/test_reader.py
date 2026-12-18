@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,7 @@ from textual.widgets import Input, OptionList
 from mdp import DEFAULT_CONSOLE_THEME
 from mdp.markdown import SelectableMarkdown
 from mdp.reader import (
+    CommentBox,
     Document,
     Reader,
     Status,
@@ -26,13 +28,16 @@ from mdp.reader import (
 )
 
 
-def make_reader(text: str, *, width: int = 40) -> tuple[Reader, Mock]:
+def make_reader(
+    text: str, *, width: int = 40, path: Path | None = None
+) -> tuple[Reader, Mock]:
     clipboard = Mock(spec=Callable[[str], bool], return_value=True)
     reader = Reader(
         SelectableMarkdown(text),
         Console(theme=DEFAULT_CONSOLE_THEME),
         clipboard,
         width=width,
+        path=path,
     )
     return reader, clipboard
 
@@ -296,6 +301,102 @@ def test_drag_outside_text_after_a_drag_does_not_copy_again(
             assert scrolled == (edge == "scrollbar")
 
     asyncio.run(scenario())
+
+
+def test_comments_save_the_selected_source_lines_as_json(
+    tmp_path: Path,
+) -> None:
+    markdown = (
+        "# Plan\n\nShip it on Monday\nafter the review\nwith the team.\n\n"
+        "```python\ndef f():\n    return 42\n```\n"
+    )
+    path = tmp_path / "plan.md"
+    path.write_text(markdown, encoding="utf-8")
+    saved = tmp_path / "plan.md.comments.json"
+
+    async def scenario() -> None:
+        reader, _ = make_reader(markdown, path=path)
+        async with reader.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            box = reader.query_one(CommentBox)
+            await pilot.press("c")
+            assert not box.display
+            assert "Select text" in str(reader.query_one(Status).content)
+            rows = reader.document_text.plain.split("\n")
+            # The paragraph wraps differently from its source, so select
+            # from "after" on source line 4 through "with" on line 5.
+            row = next(i for i, r in enumerate(rows) if "after" in r)
+            start = rows[row].index("after")
+            await pilot.mouse_down(Document, offset=(start, row))
+            await pilot.hover(Document, offset=(start + 21, row))
+            await pilot.mouse_up(Document, offset=(start + 21, row))
+            await pilot.press("c")
+            assert box.has_focus
+            assert box.border_title == "Comment on lines 4-5"
+            # Reader shortcuts such as q type text instead of quitting.
+            await pilot.press(*"Too", "space", *"quick", "ctrl+j", *"Why?")
+            # Typing clears the selection but keeps the quoted text marked.
+            content = reader.query_one(Document).content
+            assert isinstance(content, Text)
+            assert [
+                content.plain[start:end].rstrip()
+                for start, end, style in content.spans
+                if style == "reverse"
+            ] == ["after the review with"]
+            await pilot.press("enter")
+            assert not box.display
+            assert "Saved comment 1" in str(reader.query_one(Status).content)
+            code = next(i for i, r in enumerate(rows) if "return 42" in r)
+            await pilot.mouse_down(Document, offset=(5, code))
+            await pilot.mouse_up(Document, offset=(11, code))
+            await pilot.press("c", *"Use", "space", *"43", "enter")
+            # Saving with no text closes the box without a comment.
+            await pilot.mouse_down(Document, offset=(start, row))
+            await pilot.mouse_up(Document, offset=(start + 5, row))
+            await pilot.press("c", "space", "enter")
+            assert not box.display
+
+    asyncio.run(scenario())
+    review = json.loads(saved.read_text(encoding="utf-8"))
+    assert review["document"] == "plan.md"
+    assert [
+        {k: v for k, v in c.items() if k != "created_at"}
+        for c in review["comments"]
+    ] == [
+        {
+            "id": 1,
+            "start_line": 4,
+            "end_line": 5,
+            "quote": "after the review with",
+            "comment": "Too quick\nWhy?",
+        },
+        {
+            "id": 2,
+            "start_line": 9,
+            "end_line": 9,
+            "quote": "return",
+            "comment": "Use 43",
+        },
+    ]
+
+
+def test_comment_keeps_an_unreadable_comments_file(tmp_path: Path) -> None:
+    path = tmp_path / "notes.md"
+    saved = tmp_path / "notes.md.comments.json"
+    saved.write_text("not json", encoding="utf-8")
+
+    async def scenario() -> None:
+        reader, _ = make_reader("Hello world", path=path)
+        async with reader.run_test(size=(100, 20)) as pilot:
+            await pilot.mouse_down(Document, offset=(0, 0))
+            await pilot.mouse_up(Document, offset=(5, 0))
+            await pilot.press("c", *"Hi", "enter")
+            assert reader.query_one(CommentBox).text == "Hi"
+            assert reader.query_one(CommentBox).display
+            assert "Not saved" in str(reader.query_one(Status).content)
+
+    asyncio.run(scenario())
+    assert saved.read_text(encoding="utf-8") == "not json"
 
 
 def test_status_shows_reading_time_left_from_the_top_line() -> None:
