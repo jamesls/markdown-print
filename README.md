@@ -71,6 +71,18 @@ covers, the text you selected, and your comment:
 }
 ```
 
+Commented text is underlined, including comments from earlier sessions,
+and the status bar counts them. Click underlined text to open its
+comment: edit it and press `Enter` to save (the entry gains an
+`updated_at` time), or press `Ctrl+D` to delete it. A comment stays in
+the file but isn't underlined once its text no longer appears in the
+document.
+
+`C` (`Shift+C`) toggles a list of the comments in reading order, starting
+at the first one in view. Move with the arrow keys or `j`/`k` and press
+`Enter` to jump to a comment and open it. Comments whose text is gone are
+listed last, so you can still edit or delete them.
+
 Send the file back to the author, or ask an agent to read
 `plan.md.comments.json` and address each comment in `plan.md`.
 
