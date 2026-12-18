@@ -53,11 +53,13 @@ Type your comment and press `Enter` to save it; `Ctrl+J` starts a new line
 and `Esc` discards the comment. Each comment is saved as soon as you finish
 it to a JSON file next to the document, so `mdp plan.md` writes
 `plan.md.comments.json`. Every entry records the Markdown source lines it
-covers, the text you selected, and your comment:
+covers, the text you selected without layout such as list bullets and
+quote bars, and your comment. IDs aren't reused after a delete:
 
 ```json
 {
   "document": "plan.md",
+  "next_id": 2,
   "comments": [
     {
       "id": 1,
@@ -76,7 +78,8 @@ and the status bar counts them. Click underlined text to open its
 comment: edit it and press `Enter` to save (the entry gains an
 `updated_at` time), or press `Ctrl+D` to delete it. A comment stays in
 the file but isn't underlined once its text no longer appears in the
-document.
+document. If the document changed above a comment and moved its text to
+other lines, the comment marks the matching text nearest its old lines.
 
 `C` (`Shift+C`) toggles a list of the comments in reading order, starting
 at the first one in view. Move with the arrow keys or `j`/`k` and press

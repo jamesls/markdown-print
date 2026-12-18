@@ -9,6 +9,7 @@ from rich import box
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markdown import CodeBlock as RichCodeBlock
 from rich.markdown import Heading as RichHeading
+from rich.markdown import ImageItem as RichImageItem
 from rich.markdown import Markdown as RichMarkdown
 from rich.markdown import MarkdownContext, MarkdownElement
 from rich.markdown import Paragraph as RichParagraph
@@ -112,6 +113,48 @@ class SourceTableData(SourceText, RichTableDataElement):
     pass
 
 
+class SourceImage(SourceText, RichImageItem):
+    pass
+
+
+def number_inline_lines(token: Token) -> None:
+    """Record each inline child's 1-based source line in its `meta`.
+
+    Children don't carry lines, and a break token isn't the only way a
+    paragraph moves to the next line: code spans, inline HTML, and image
+    alt text can span lines too. So find each child in the raw source.
+    Text with escapes or entities doesn't appear as is, so it keeps the
+    line of the child before it.
+    """
+    raw = token.content
+    line = (token.map[0] if token.map else 0) + 1
+    position = 0
+    for child in token.children or []:
+        if child.type in {"softbreak", "hardbreak"}:
+            found, end = raw.find("\n", position), 1
+        elif child.type == "code_inline":
+            # Its content has the span's line breaks as spaces, so find
+            # the backticks around it instead.
+            found = raw.find(child.markup, position)
+            close = raw.find(child.markup, found + len(child.markup))
+            end = close + len(child.markup) - found
+        elif child.content:
+            found, end = raw.find(child.content, position), len(child.content)
+        else:
+            continue
+        if found < 0 or end < 0:
+            continue
+        line += raw.count("\n", position, found)
+        if child.type in {"softbreak", "hardbreak"}:
+            # A break's text, a space, belongs to the line it starts.
+            line += 1
+        child.meta["mdp_line"] = line
+        line += raw.count("\n", found, found + end) - (
+            child.type in {"softbreak", "hardbreak"}
+        )
+        position = found + end
+
+
 _heading_ids = count()
 
 
@@ -138,15 +181,18 @@ class SelectableMarkdown(LeftAlignedMarkdown):
     elements["paragraph_open"] = SourceParagraph
     elements["td_open"] = SourceTableData
     elements["th_open"] = SourceTableData
+    elements["image"] = SourceImage
     line = 1
 
     def _flatten_tokens(self, tokens: Iterable[Token]) -> Iterable[Token]:
         # Rich handles each token as it's yielded, so `line` is the 1-based
         # source line of the text being handled. Only block and inline
-        # tokens carry their lines, so count the breaks within a paragraph.
+        # tokens carry their lines, so number an inline token's children.
         for token in tokens:
+            if token.type == "inline":
+                number_inline_lines(token)
             if token.map:
                 self.line = token.map[0] + 1
-            elif token.type in {"softbreak", "hardbreak"}:
-                self.line += 1
+            elif "mdp_line" in token.meta:
+                self.line = token.meta["mdp_line"]
             yield from super()._flatten_tokens([token])

@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+from bisect import bisect_right
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -127,72 +128,131 @@ def find_headings(text: Text) -> list[tuple[int, int, str]]:
     return headings
 
 
-def source_lines(text: Text, selection: Selection) -> tuple[int, int] | None:
-    """Return the first and last Markdown source lines a selection covers.
+class SourceMap:
+    """Where each part of the rendered text is in the Markdown source.
 
-    Only selected text counts, not spaces or layout such as panel borders
-    and code padding, so a selection of only those returns None.
+    It's built once per render, so finding the source of any range of
+    the document doesn't scan the whole document again.
     """
-    rows = text.split("\n", allow_blank=True)
-    start = selection.start or Offset(0, 0)
-    end = selection.end or Offset(len(rows[-1]), len(rows) - 1)
-    found: list[int] = []
-    for y in range(start.y, min(end.y, len(rows) - 1) + 1):
-        first = start.x if y == start.y else 0
-        last = end.x if y == end.y else len(rows[y])
-        for span_start, span_end, style in rows[y].spans:
-            selected = rows[y].plain[
-                max(first, span_start) : min(last, span_end)
-            ]
+
+    def __init__(self, text: Text) -> None:
+        self.plain = text.plain
+        # Each rendered segment is its own span, so spans don't overlap
+        # and sort by where they start.
+        self.spans = sorted(
+            (start, end, style.meta["mdp_lines"])
+            for start, end, style in text.spans
+            if isinstance(style, Style) and style.meta.get("mdp_lines")
+        )
+        self.starts = [start for start, _, _ in self.spans]
+        self.row_starts = [0]
+        self.row_starts.extend(m.end() for m in re.finditer("\n", self.plain))
+        # The text with layout, such as quote bars, list bullets, table
+        # rules, and padding, replaced by NUL. Only source text is left to
+        # quote or match, so a quote matches wherever its text rewraps.
+        content = list(re.sub("[^\n]", "\0", self.plain))
+        for start, end, _ in self.spans:
+            content[start:end] = self.plain[start:end]
+        self.content = "".join(content)
+
+    def index(self, offset: Offset) -> int:
+        """Return the index of a row and column, clamped to the text."""
+        y = min(offset.y, len(self.row_starts) - 1)
+        row_end = (
+            self.row_starts[y + 1] - 1
+            if y + 1 < len(self.row_starts)
+            else len(self.plain)
+        )
+        return min(self.row_starts[y] + offset.x, row_end)
+
+    def row(self, index: int) -> int:
+        """Return the row of an index."""
+        return bisect_right(self.row_starts, index) - 1
+
+    def lines(self, start: int, end: int) -> tuple[int, int] | None:
+        """Return the first and last source lines of the text in a range.
+
+        Spaces and layout don't count, so a range of only those returns
+        None.
+        """
+        found: list[int] = []
+        index = max(0, bisect_right(self.starts, start) - 1)
+        while index < len(self.spans):
+            span_start, span_end, lines = self.spans[index]
+            if span_start >= end:
+                break
             if (
-                selected.strip()
-                and isinstance(style, Style)
-                and (lines := style.meta.get("mdp_lines"))
+                span_end > start
+                and self.plain[
+                    max(span_start, start) : min(span_end, end)
+                ].strip()
             ):
                 found.extend(lines)
-    return (min(found), max(found)) if found else None
+            index += 1
+        return (min(found), max(found)) if found else None
+
+    def quote(self, start: int, end: int) -> str:
+        """Return the source text in a range, one line per rendered row.
+
+        Layout at either end of a row is left out, and layout within a
+        row, such as between table cells, becomes a space.
+        """
+        rows = (
+            re.sub("\0+", " ", row.strip("\0")).rstrip()
+            for row in self.content[start:end].split("\n")
+        )
+        return "\n".join(row for row in rows if row)
 
 
-def find_quote(text: Text, comment: Comment) -> tuple[int, int] | None:
+def find_quote(source: SourceMap, comment: Comment) -> tuple[int, int] | None:
     """Return where a comment's quoted text is in the rendered document.
 
     The document may have rewrapped since the comment was written, so any
-    run of whitespace matches any other, and the match must come from the
-    comment's source lines when it has them. Returns None when the text is
-    no longer there, such as after the author edited it.
+    run of whitespace or layout matches any other. A match on the
+    comment's source lines wins; when there's none, such as after the
+    author added text above it, the match nearest those lines. Returns
+    None when the text is no longer there.
     """
     quote = comment.get("quote")
     if not isinstance(quote, str) or not quote.split():
         return None
-    plain = text.plain
-    pattern = r"\s+".join(re.escape(word) for word in quote.split())
+    pattern = r"[\s\0]+".join(re.escape(word) for word in quote.split())
     start_line, end_line = comment.get("start_line"), comment.get("end_line")
-    for match in re.finditer(pattern, plain):
-        if not isinstance(start_line, int) or not isinstance(end_line, int):
+    if not isinstance(start_line, int) or not isinstance(end_line, int):
+        match = re.search(pattern, source.content)
+        return match.span() if match else None
+    nearest: tuple[int, tuple[int, int]] | None = None
+    for match in re.finditer(pattern, source.content):
+        lines = source.lines(*match.span())
+        if lines is None:
+            continue
+        if lines[0] <= end_line and lines[1] >= start_line:
             return match.span()
-        lines = source_lines(
-            text,
-            Selection(
-                offset_of(plain, match.start()), offset_of(plain, match.end())
-            ),
-        )
-        if lines and lines[0] <= end_line and lines[1] >= start_line:
-            return match.span()
+        distance = min(abs(lines[0] - start_line), abs(lines[1] - end_line))
+        if nearest is None or distance < nearest[0]:
+            nearest = (distance, match.span())
+    return nearest[1] if nearest else None
+
+
+def saved_lines(comment: Comment) -> tuple[int, int] | None:
+    """Return the source lines a comment was saved with, if it has them."""
+    first, last = comment.get("start_line"), comment.get("end_line")
+    if isinstance(first, int) and isinstance(last, int):
+        return first, last
     return None
 
 
-def offset_of(plain: str, index: int) -> Offset:
-    """Return the column and row of a character index in rendered text."""
-    row_start = plain.rfind("\n", 0, index) + 1
-    return Offset(index - row_start, plain.count("\n", 0, row_start))
-
-
-def comment_label(comment: Comment, found: bool) -> Text:
+def comment_label(
+    comment: Comment, lines: tuple[int, int] | None, found: bool
+) -> Text:
     """Return a comment's entry in the comment list."""
-    first, last = comment.get("start_line"), comment.get("end_line")
     where = ""
-    if first is not None:
-        where = f"L{first}" if first == last else f"L{first}-{last}"
+    if lines:
+        where = (
+            f"L{lines[0]}"
+            if lines[0] == lines[1]
+            else f"L{lines[0]}-{lines[1]}"
+        )
     if not found:
         where += " (text gone)"
     summary = str(comment.get("comment", "")).strip().split("\n")[0]
@@ -207,9 +267,11 @@ def mark(text: Text, start: int, end: int, style: str) -> None:
 
 
 class CommentBox(TextArea):
-    """Enter saves the comment; Shift+Enter or Ctrl+J starts a new line.
+    """Enter saves the comment; Ctrl+J starts a new line.
 
-    Ctrl+D deletes the comment rather than the character after the cursor.
+    Shift+Enter starts one too, in terminals that report it apart from
+    Enter. Ctrl+D deletes the comment rather than the character after the
+    cursor.
     """
 
     class Submitted(Message):
@@ -438,6 +500,9 @@ class Reader(App[None]):
         self.comments: list[Comment] = []
         # Where each comment's quoted text is in `document_text`.
         self.comment_spans: list[tuple[int, int, Comment]] = []
+        # Where the text the open comment box is about is, if found.
+        self.target: tuple[int, int] | None = None
+        self.source = SourceMap(Text())
         # Comments in reading order, with where their text is, if found.
         self.listed: list[tuple[Comment, tuple[int, int] | None]] = []
         self.document_text = Text()
@@ -516,6 +581,7 @@ class Reader(App[None]):
         self.document_text = render_text(
             self.renderable, self.render_console, width
         )
+        self.source = SourceMap(self.document_text)
         # Code blocks don't count toward the reading time, so skip them.
         self.line_words = [
             0 if code_indent(line) else len(WORD_PATTERN.findall(line.plain))
@@ -548,7 +614,7 @@ class Reader(App[None]):
             except (OSError, ValueError) as error:
                 self.show_status(f"Comments not loaded: {error}")
         found = [
-            (comment, find_quote(self.document_text, comment))
+            (comment, find_quote(self.source, comment))
             for comment in self.comments
         ]
         self.comment_spans = [
@@ -567,13 +633,35 @@ class Reader(App[None]):
         comment_list = self.query_one("#comment-list", Contents)
         highlighted = comment_list.highlighted
         comment_list.set_options(
-            comment_label(comment, span is not None)
+            comment_label(
+                comment, self.lines_of(comment, span), span is not None
+            )
             for comment, span in self.listed
         )
         if highlighted is not None and self.listed:
             comment_list.highlighted = min(highlighted, len(self.listed) - 1)
-        self.query_one(Document).update(self.marked_text())
+        if self.query_one(CommentBox).display:
+            # The text the open box is about may have moved in a re-render.
+            quote, lines = self.commenting
+            self.target = find_quote(
+                self.source,
+                {
+                    "quote": quote,
+                    "start_line": lines[0] if lines else None,
+                    "end_line": lines[1] if lines else None,
+                },
+            )
+        self.show_marks()
         self.refresh_status()
+
+    def show_marks(self) -> None:
+        """Show the document with its comments and the box's text marked."""
+        text = self.marked_text()
+        # Typing in the box clears the selection, so mark the text the
+        # comment is about the way search marks a match.
+        if self.target:
+            mark(text, *self.target, "reverse")
+        self.query_one(Document).update(text)
 
     def marked_text(self) -> Text:
         """Return the document with commented text underlined."""
@@ -609,6 +697,17 @@ class Reader(App[None]):
         self.action_copy_selection()
 
     def action_copy_selection(self) -> None:
+        # This binding takes Ctrl+C from the comment box, so copy its text.
+        if isinstance(self.focused, CommentBox):
+            text = self.focused.selected_text
+            if not text:
+                return
+            if self.clipboard_writer(text):
+                self.copied_text = text
+            else:
+                self.copy_to_clipboard(text)
+            self.show_status("Copied")
+            return
         # Copy only the document, never the search field or status bar.
         document = self.query_one(Document)
         selection = document.text_selection
@@ -628,7 +727,8 @@ class Reader(App[None]):
     def action_cancel(self) -> None:
         self.screen.clear_selection()
         self.editing = None
-        self.query_one(Document).update(self.marked_text())
+        self.target = None
+        self.show_marks()
         self.query_one("#search", Input).display = False
         self.query_one(CommentBox).display = False
         self.query_one("#contents", Contents).display = False
@@ -687,12 +787,11 @@ class Reader(App[None]):
             return
         # Start from the first comment at or below the top of the viewport.
         top = self.query_one("#viewport", VerticalScroll).scroll_y
-        plain = self.document_text.plain
         comment_list.highlighted = next(
             (
                 index
                 for index, (_, span) in enumerate(self.listed)
-                if span and plain.count("\n", 0, span[0]) >= top
+                if span and self.source.row(span[0]) >= top
             ),
             0,
         )
@@ -705,45 +804,41 @@ class Reader(App[None]):
         if self.path is None:
             self.show_status("Comments need a Markdown file")
             return
-        document = self.query_one(Document)
-        selection = document.text_selection
-        result = document.get_selection(selection) if selection else None
-        if selection is None or result is None or not result[0].strip():
+        selection = self.query_one(Document).text_selection
+        start = end = 0
+        if selection is not None:
+            start = self.source.index(selection.start or Offset(0, 0))
+            end = (
+                self.source.index(selection.end)
+                if selection.end
+                else len(self.source.plain)
+            )
+        quote = self.source.quote(start, end)
+        if not quote:
             self.show_status("Select text to comment on")
             return
-        lines = source_lines(self.document_text, selection)
-        self.commenting = (result[0], lines)
+        lines = self.source.lines(start, end)
+        self.commenting = (quote, lines)
         self.editing = None
-        plain = self.document_text.plain
-        rows = plain.split("\n")
-        start = selection.start or Offset(0, 0)
-        end = selection.end or Offset(len(rows[-1]), len(rows) - 1)
         if lines is None:
             title = "Comment"
         elif lines[0] == lines[1]:
             title = f"Comment on line {lines[0]}"
         else:
             title = f"Comment on lines {lines[0]}-{lines[1]}"
-        self.open_comment_box(
-            title,
-            "",
-            (
-                sum(len(row) + 1 for row in rows[: start.y]) + start.x,
-                sum(len(row) + 1 for row in rows[: end.y]) + end.x,
-            ),
-        )
+        self.open_comment_box(title, "", (start, end))
 
     def on_document_clicked(self, event: Document.Clicked) -> None:
         if self.query_one(CommentBox).display:
             return
-        plain = self.document_text.plain
-        rows = plain.split("\n")
-        if event.offset.y >= len(rows):
+        index = self.source.index(event.offset)
+        # A click on layout, such as a blank row or the padding past the
+        # end of a row, is on no text, even inside a comment that wraps.
+        if index >= len(self.source.plain) or self.source.content[index] in {
+            "\n",
+            "\0",
+        }:
             return
-        index = (
-            sum(len(row) + 1 for row in rows[: event.offset.y])
-            + event.offset.x
-        )
         # Comments can overlap, so open the most specific one.
         clicked = [
             (end - start, start, end, comment)
@@ -755,17 +850,29 @@ class Reader(App[None]):
         _, start, end, comment = min(clicked, key=lambda found: found[:2])
         self.open_saved_comment(comment, (start, end))
 
+    def lines_of(
+        self, comment: Comment, span: tuple[int, int] | None
+    ) -> tuple[int, int] | None:
+        """Return the lines a comment's text is on now, else where it was.
+
+        Text moves when the document changes above it after it's saved.
+        """
+        return (self.source.lines(*span) if span else None) or saved_lines(
+            comment
+        )
+
     def open_saved_comment(
         self, comment: Comment, span: tuple[int, int] | None
     ) -> None:
         """Open a saved comment to edit, marking its text if it's found."""
         self.editing = comment["id"]
-        first, last = comment.get("start_line"), comment.get("end_line")
+        lines = self.lines_of(comment, span)
+        self.commenting = (str(comment.get("quote", "")), lines)
         title = f"Comment {comment['id']}"
-        if first is not None and first == last:
-            title += f" on line {first}"
-        elif first is not None:
-            title += f" on lines {first}-{last}"
+        if lines and lines[0] == lines[1]:
+            title += f" on line {lines[0]}"
+        elif lines:
+            title += f" on lines {lines[0]}-{lines[1]}"
         self.open_comment_box(title, str(comment.get("comment", "")), span)
         if span is None:
             self.show_status("Its text is no longer in the document")
@@ -777,12 +884,8 @@ class Reader(App[None]):
         assert self.path is not None
         self.query_one("#contents", Contents).display = False
         self.query_one("#comment-list", Contents).display = False
-        # Typing in the box clears the selection, so mark the text the
-        # comment is about the way search marks a match.
-        marked = self.marked_text()
-        if span:
-            mark(marked, *span, "reverse")
-        self.query_one(Document).update(marked)
+        self.target = span
+        self.show_marks()
         box = self.query_one(CommentBox)
         box.border_title = title
         box.border_subtitle = (
@@ -799,9 +902,7 @@ class Reader(App[None]):
             return
         # The box covers the bottom of the viewport, so bring the text into
         # view above it, which also jumps to a comment opened from the list.
-        plain = self.document_text.plain
-        first = plain.count("\n", 0, span[0])
-        last = plain.count("\n", 0, span[1])
+        first, last = self.source.row(span[0]), self.source.row(span[1])
         self.call_after_refresh(
             self.query_one("#viewport", VerticalScroll).scroll_to_region,
             Region(0, first, 1, last - first + 1),
@@ -837,8 +938,12 @@ class Reader(App[None]):
     def on_comment_box_deleted(self, event: CommentBox.Deleted) -> None:
         assert self.path is not None
         if self.editing is None:
-            # A comment that was never saved only needs closing.
-            self.action_cancel()
+            # A comment that was never saved has nothing to delete, so keep
+            # what was typed rather than lose it to a stray key.
+            if self.query_one(CommentBox).text.strip():
+                self.show_status("Not saved yet | Esc discards it")
+            else:
+                self.action_cancel()
             return
         comment_id = self.editing
         try:

@@ -23,9 +23,11 @@ from mdp.reader import (
     CommentBox,
     Document,
     Reader,
+    SourceMap,
     Status,
     copy_native,
     find_headings,
+    find_quote,
     render_text,
 )
 
@@ -457,6 +459,12 @@ def test_saved_comments_are_marked_and_can_be_edited_or_deleted(
             await pilot.press("escape")
             await drag_like_a_terminal(pilot, (2, 0), (2, 0))
             assert not box.display
+            # A blank row isn't the start of the marked row below it, and
+            # the space past a row's end isn't part of the comment that
+            # wraps from it.
+            await drag_like_a_terminal(pilot, (2, 1), (2, 1))
+            await drag_like_a_terminal(pilot, (19, 2), (19, 2))
+            assert not box.display
             await drag_like_a_terminal(pilot, (2, 2), (2, 2))
             assert box.display
             assert box.border_title == "Comment 1 on line 3"
@@ -489,7 +497,8 @@ def test_comment_list_jumps_to_comments_in_reading_order(
     path = tmp_path / "long.md"
     saved = tmp_path / "long.md.comments.json"
     comments = [
-        (1, 101, "Para 50 words", "Far down\nsecond line"),
+        # Saved before two lines were added above it.
+        (1, 99, "Para 50 words", "Far down\nsecond line"),
         (2, 7, "Para 3 words", "Near top"),
         (3, 9, "Deleted text", "Gone"),
     ]
@@ -547,6 +556,107 @@ def test_comment_list_jumps_to_comments_in_reading_order(
     asyncio.run(scenario())
     review = json.loads(saved.read_text(encoding="utf-8"))
     assert [c["id"] for c in review["comments"]] == [1, 2]
+
+
+def test_comment_box_keeps_its_text_and_mark(tmp_path: Path) -> None:
+    path = tmp_path / "plan.md"
+
+    async def scenario() -> None:
+        reader, clipboard = make_reader(
+            "Ship it on Monday after the review with the team today.",
+            path=path,
+        )
+        async with reader.run_test(size=(100, 20)) as pilot:
+            await pilot.pause()
+            # Select "team" on the second row, which moves as it rewraps.
+            await drag_like_a_terminal(pilot, (4, 1), (8, 1))
+            await pilot.press("c", *"Hi")
+            box = reader.query_one(CommentBox)
+            # Ctrl+D deletes saved comments; an unsaved one keeps its text.
+            await pilot.press("ctrl+d")
+            assert box.display
+            assert box.text == "Hi"
+            # Ctrl+C copies from the box, not the document.
+            clipboard.reset_mock()
+            box.select_all()
+            await pilot.press("ctrl+c")
+            clipboard.assert_called_once_with("Hi")
+            # Rewrapping keeps the text the comment is about marked.
+            await pilot.resize_terminal(30, 20)
+            await pilot.pause()
+            assert reader.rendered_width < 40
+            content = reader.query_one(Document).content
+            assert isinstance(content, Text)
+            assert (
+                " ".join(
+                    content.plain[start:end]
+                    for start, end, style in content.spans
+                    if style == "reverse"
+                )
+                == "team"
+            )
+
+    asyncio.run(scenario())
+    assert not path.with_name("plan.md.comments.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("markdown", "text", "line"),
+    [
+        ("Use `foo\nbar` here\nnext line", "next line", 3),
+        ("A <span\nclass=x>b</span> c\nnext line", "next line", 3),
+        ("![alt\ntext](x.png) after\nnext line", "next line", 3),
+        ("Intro\n\n![diagram](x.png)", "diagram", 3),
+    ],
+    ids=["code-span", "html", "image-alt", "image"],
+)
+def test_source_lines_follow_markup_that_spans_lines(
+    markdown: str, text: str, line: int
+) -> None:
+    source = SourceMap(
+        render_text(SelectableMarkdown(markdown), Console(), 60)
+    )
+    start = source.content.index(text)
+    assert source.lines(start, start + len(text)) == (line, line)
+
+
+def test_quotes_leave_out_layout_and_match_at_another_width() -> None:
+    markdown = "Intro\n\n> alpha beta gamma delta epsilon zeta\n"
+
+    def source(width: int) -> SourceMap:
+        return SourceMap(
+            render_text(SelectableMarkdown(markdown), Console(), width)
+        )
+
+    narrow = source(20)
+    start = narrow.content.index("alpha")
+    quote = narrow.quote(start, len(narrow.plain))
+    assert quote == "alpha beta gamma\ndelta epsilon\nzeta"
+    wide = source(60)
+    span = find_quote(
+        wide, {"id": 1, "start_line": 3, "end_line": 3, "quote": quote}
+    )
+    assert span is not None
+    assert (
+        wide.plain[span[0] : span[1]] == "alpha beta gamma delta epsilon zeta"
+    )
+
+
+def test_find_quote_follows_text_the_author_moved() -> None:
+    comment = {"id": 1, "start_line": 3, "end_line": 3, "quote": "on Monday"}
+    filler = "\n\n".join(f"Filler {i}" for i in range(10))
+    # Text added above moves the paragraph from line 3 to line 5, and a
+    # later paragraph says the same words farther away.
+    markdown = (
+        f"Intro.\n\nAdded above.\n\nShip it on Monday.\n\n{filler}"
+        "\n\nNot on Monday."
+    )
+    source = SourceMap(
+        render_text(SelectableMarkdown(markdown), Console(), 40)
+    )
+    span = find_quote(source, comment)
+    assert span is not None
+    assert source.lines(*span) == (5, 5)
 
 
 def test_comment_keeps_an_unreadable_comments_file(tmp_path: Path) -> None:

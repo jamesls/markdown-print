@@ -22,17 +22,25 @@ def comments_path(document: Path) -> Path:
 def load_comments(document: Path) -> list[Comment]:
     """Return the document's comments, or none if it has no comments file.
 
-    Entries without a numeric ID can't be told apart, so they're skipped.
+    Entries without a numeric ID can't be told apart, so they're skipped,
+    and so are later entries that reuse an ID, since editing or deleting
+    by that ID changes the first.
 
     Raises:
         OSError: The file couldn't be read.
         ValueError: The file exists but doesn't hold review comments.
     """
-    return [
-        comment
-        for comment in _read(document)["comments"]
-        if isinstance(comment, dict) and isinstance(comment.get("id"), int)
-    ]
+    comments: list[Comment] = []
+    seen: set[int] = set()
+    for comment in _read(document)["comments"]:
+        if (
+            isinstance(comment, dict)
+            and isinstance(comment.get("id"), int)
+            and comment["id"] not in seen
+        ):
+            seen.add(comment["id"])
+            comments.append(comment)
+    return comments
 
 
 def add_comment(
@@ -55,7 +63,14 @@ def add_comment(
         for c in comments
         if isinstance(c, dict) and isinstance(c.get("id"), int)
     ]
-    comment_id = max(ids, default=0) + 1
+    # IDs aren't reused after a delete, since the author or an agent
+    # may have noted which comments they addressed by ID.
+    next_id = review.get("next_id")
+    comment_id = max(
+        max(ids, default=0) + 1,
+        next_id if isinstance(next_id, int) else 1,
+    )
+    review["next_id"] = comment_id + 1
     comments.append({
         "id": comment_id,
         "start_line": lines[0] if lines else None,
@@ -99,7 +114,7 @@ def _read(document: Path) -> dict[str, Any]:
     try:
         review: Any = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"document": document.name, "comments": []}
+        return {"document": document.name, "next_id": 1, "comments": []}
     match review:
         case {"comments": list()}:
             return review
