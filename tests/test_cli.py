@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tomllib
 from io import StringIO
 from pathlib import Path
 
@@ -35,6 +36,18 @@ def test_main_with_missing_file_exits_with_error(
     assert exc_info.value.code == 2
     captured = capsys.readouterr()
     assert "File not found" in captured.err
+
+
+def test_main_version_prints_package_version(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+
+    assert exc_info.value.code == 0
+    pyproject = Path(__file__).parent.parent / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text())["project"]["version"]
+    assert capsys.readouterr().out == f"mdp {expected}\n"
 
 
 def test_markdown_headings_render_left_aligned() -> None:
