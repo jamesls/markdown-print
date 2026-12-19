@@ -5,6 +5,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from markdown_it import MarkdownIt
@@ -145,6 +146,7 @@ def render_markdown(
     code_theme: str = DEFAULT_CODE_THEME,
     hyperlinks: bool = True,
     pager: Pager | Literal["less"] | None = None,
+    path: Path | None = None,
 ) -> None:
     """Render markdown text to the console.
 
@@ -156,6 +158,8 @@ def render_markdown(
         code_theme: Pygments theme for code blocks.
         hyperlinks: Render clickable hyperlinks.
         pager: Custom pager or "less", instead of the interactive reader.
+        path: The Markdown file, which the interactive reader saves review
+            comments next to.
     """
     if width < 1:
         raise ValueError("width must be greater than zero")
@@ -186,6 +190,7 @@ def render_markdown(
             center=center,
             stats=footer.plain,
             word_count=stats.word_count,
+            path=path,
         )
         return
     renderable: RenderableType = Group(markdown, Text(""), footer)
