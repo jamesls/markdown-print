@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from importlib.metadata import version
 from pathlib import Path
 
 from mdp import DEFAULT_WIDTH, render_markdown
@@ -16,6 +17,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "path",
         metavar="PATH",
         help="Path to a Markdown file.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {version('markdown-print')}",
     )
     parser.add_argument(
         "--page",
